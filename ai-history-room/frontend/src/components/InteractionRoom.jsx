@@ -1,7 +1,16 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import axios from 'axios';
-import { ThreeCanvas } from './ThreeCanvas';
+import { CharacterAvatar } from './CharacterAvatars';
 import { playClickSound, playDialogueBeep, playChimeSound } from '../utils/soundEffects';
+import { startTranscription } from '../utils/sarvamTranscriber';
+import { applyTranscriptEvent, createTranscriptState } from '../utils/liveTranscript';
+import { speakWithSarvam } from '../utils/sarvamSpeech';
+
+const MIC_STATUS_TEXT = {
+  connecting: "Connecting to Sarvam…",
+  listening: "Listening — speak now. Your words appear in the box as you talk.",
+  finishing: "Finishing transcription…",
+};
 
 export function InteractionRoom({ event, character, onBackToCharacters, onBackToEvents }) {
   const [messages, setMessages] = useState(() => [
@@ -16,102 +25,54 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
   const [isLoading, setIsLoading] = useState(false);
   const [isSpeaking, setIsSpeaking] = useState(false);
   const [speechEnabled, setSpeechEnabled] = useState(true);
-  const [isListening, setIsListening] = useState(false);
+  // Microphone: "idle" | "connecting" | "listening" | "finishing"
+  const [micStatus, setMicStatus] = useState("idle");
+  const [voiceActivity, setVoiceActivity] = useState(false);
   const [displayedText, setDisplayedText] = useState(character.greeting);
   const [showHistoryModal, setShowHistoryModal] = useState(false);
   const [apiNotice, setApiNotice] = useState(null);
 
   const typewriterRef = useRef(null);
-  const recognitionRef = useRef(null);
-  const currentUtteranceRef = useRef(null);
+  const transcriberRef = useRef(null);
+  const transcriptStateRef = useRef(createTranscriptState());
+  const inputValueRef = useRef("");
+  const speechRef = useRef(null);
+  const spokenLanguageRef = useRef(null);
+  const isListening = micStatus !== "idle";
 
-  // Initialize Speech Synthesis for the latest character message
+  // Single place that changes the message box, so live transcripts always see the latest text.
+  const updateInput = useCallback((value) => {
+    inputValueRef.current = value;
+    setInputText(value);
+  }, []);
+
+  // Speak a character reply with Sarvam Bulbul v4 Flash. Never runs when Voice is off.
   const speakText = useCallback((text) => {
-    if (!speechEnabled || !('speechSynthesis' in window)) return;
-
-    try {
-      window.speechSynthesis.cancel();
-      // Remove demo mode bracketed header if present from spoken audio
-      const cleanText = text.replace(/\[.*?\]/g, '').trim();
-      const utterance = new SpeechSynthesisUtterance(cleanText);
-      utterance.pitch = character.pitch || 1.0;
-      utterance.rate = character.rate || 0.92;
-
-      // Select suitable English voice if available
-      const voices = window.speechSynthesis.getVoices();
-      if (voices.length > 0) {
-        const preferred = voices.find(v => v.lang.startsWith('en') && (
-          character.name.includes("Marie") || character.name.includes("Molly") || character.name.includes("Margaret")
-            ? v.name.toLowerCase().includes("female") || v.name.toLowerCase().includes("zira")
-            : v.name.toLowerCase().includes("male") || v.name.toLowerCase().includes("david")
-        ));
-        if (preferred) utterance.voice = preferred;
-      }
-
-      utterance.onstart = () => {
-        setIsSpeaking(true);
-      };
-      utterance.onend = () => {
-        setIsSpeaking(false);
-      };
-      utterance.onerror = () => {
-        setIsSpeaking(false);
-      };
-
-      currentUtteranceRef.current = utterance;
-      window.speechSynthesis.speak(utterance);
-    } catch {
-      setIsSpeaking(false);
-    }
+    if (!speechEnabled || !text) return;
+    speechRef.current?.stop();
+    speechRef.current = speakWithSarvam(text, {
+      character: character.name,
+      languageHint: spokenLanguageRef.current,
+      onStart: () => setIsSpeaking(true),
+      onEnd: () => setIsSpeaking(false),
+      onError: (error) => setApiNotice(`Voice unavailable: ${error.message}`),
+    });
   }, [speechEnabled, character]);
 
   // Stop character speech
   const stopSpeech = useCallback(() => {
-    if ('speechSynthesis' in window) {
-      window.speechSynthesis.cancel();
-    }
+    speechRef.current?.stop();
+    speechRef.current = null;
     setIsSpeaking(false);
   }, []);
 
-  // Initialize Speech Recognition (Web Speech API - 100% free)
+  // Stop audio and microphone when leaving the chamber.
   useEffect(() => {
-    const SpeechRecognition = window.SpeechRecognition || window.webkitSpeechRecognition;
-    if (SpeechRecognition) {
-      const recognition = new SpeechRecognition();
-      recognition.continuous = false;
-      recognition.interimResults = true;
-      recognition.lang = 'en-US';
-
-      recognition.onstart = () => {
-        setIsListening(true);
-      };
-
-      recognition.onresult = (event) => {
-        let transcript = '';
-        for (let i = event.resultIndex; i < event.results.length; i++) {
-          transcript += event.results[i][0].transcript;
-        }
-        setInputText(transcript);
-      };
-
-      recognition.onerror = () => {
-        setIsListening(false);
-      };
-
-      recognition.onend = () => {
-        setIsListening(false);
-      };
-
-      recognitionRef.current = recognition;
-    }
-
     return () => {
-      stopSpeech();
-      if (recognitionRef.current) {
-        recognitionRef.current.abort();
-      }
+      speechRef.current?.stop();
+      transcriberRef.current?.cancel();
     };
-  }, [stopSpeech]);
+  }, []);
 
   // Typewriter effect for latest character message
   useEffect(() => {
@@ -153,24 +114,54 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
     }
   };
 
-  // Toggle microphone recording
-  const handleToggleVoiceInput = () => {
+  // Live transcription event from Sarvam: write it into the editable message box.
+  const handleTranscriptEvent = useCallback((event) => {
+    if (event.type === "partial" || event.type === "final") {
+      if (event.language) spokenLanguageRef.current = event.language;
+      const result = applyTranscriptEvent(inputValueRef.current, transcriptStateRef.current, event);
+      transcriptStateRef.current = result.state;
+      if (result.text !== inputValueRef.current) updateInput(result.text);
+      if (event.type === "final") setVoiceActivity(false);
+    } else if (event.type === "speech_start") {
+      setVoiceActivity(true);
+    } else if (event.type === "speech_end") {
+      setVoiceActivity(false);
+    } else if (event.type === "error") {
+      setApiNotice(`Voice input: ${event.message}`);
+    }
+  }, [updateInput]);
+
+  // Toggle microphone recording (Sarvam Saaras v4 realtime). Never sends automatically.
+  const handleToggleVoiceInput = async () => {
     playClickSound();
-    if (!recognitionRef.current) {
-      alert("Voice input is not supported in this browser. Please use Chrome, Edge, or Safari.");
+    if (isListening) {
+      transcriberRef.current?.stop();
       return;
     }
-    if (isListening) {
-      recognitionRef.current.stop();
-    } else {
-      stopSpeech();
-      setInputText("");
-      try {
-        recognitionRef.current.start();
-      } catch {
-        // already started
-      }
+    stopSpeech();
+    setApiNotice(null);
+    transcriptStateRef.current = createTranscriptState();
+    try {
+      transcriberRef.current = await startTranscription({
+        onEvent: handleTranscriptEvent,
+        onStatus: (status) => {
+          setMicStatus(status);
+          if (status === "idle") {
+            setVoiceActivity(false);
+            transcriberRef.current = null;
+          }
+        },
+      });
+    } catch (error) {
+      setMicStatus("idle");
+      setApiNotice(`Voice input: ${error.message}`);
     }
+  };
+
+  const handleClearInput = () => {
+    playClickSound();
+    transcriptStateRef.current = { ...transcriptStateRef.current, tail: "", userEdited: true };
+    updateInput("");
   };
 
   // Send message to backend
@@ -180,7 +171,11 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
 
     playClickSound();
     stopSpeech();
-    setInputText("");
+    // Sending ends any recording, so late transcripts cannot refill the box.
+    transcriberRef.current?.cancel();
+    transcriberRef.current = null;
+    transcriptStateRef.current = createTranscriptState();
+    updateInput("");
 
     const userMessage = {
       role: "user",
@@ -219,7 +214,7 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
       };
 
       if (replyData.is_demo) {
-        setApiNotice("Notice: Running in Demo Historical Mode. Set GEMINI_API_KEY in backend/.env for real-time generative responses.");
+        setApiNotice("Demo mode is on (DEMO_MODE=true in backend/.env). These replies are scripted, not generated by Gemini.");
       } else {
         setApiNotice(null);
       }
@@ -227,16 +222,16 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
       setMessages(prev => [...prev, characterReply]);
       playChimeSound();
     } catch (error) {
-      console.error("Backend request failed:", error);
-      // Graceful fallback dialogue if backend is completely down
-      const fallbackReply = {
-        role: "character",
-        content: `[Backend Offline - Ensure 'uvicorn main:app' is running on port 8000]\n\nI remain here in the halls of ${event.year}. It seems our temporal transmission failed to connect to the backend server.`,
-        timestamp: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-        isDemo: true
-      };
-      setMessages(prev => [...prev, fallbackReply]);
-      setApiNotice("Backend connection failed. Please ensure your FastAPI backend is running on http://127.0.0.1:8000.");
+      console.error("Chat request failed:", error);
+      // No invented reply: report the problem and let the user retry.
+      const detail = error.response?.data?.detail;
+      if (detail?.message) {
+        setApiNotice(detail.message);
+      } else if (error.response) {
+        setApiNotice(`The backend returned an error (${error.response.status}). Please try again.`);
+      } else {
+        setApiNotice("Backend connection failed. Please ensure your FastAPI backend is running on http://127.0.0.1:8000.");
+      }
     } finally {
       setIsLoading(false);
     }
@@ -305,12 +300,13 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
 
       {/* Main Historical Stage */}
       <div className="character-stage">
-        {/* 3D Historical Character & Authentic Static 3D Environment */}
-        <div className="three-d-stage-container">
-          <ThreeCanvas
-            eventId={event.id}
-            characterId={character.avatarId}
+        {/* Character portrait: the same avatar shown on the witness select screen */}
+        <div className="three-d-stage-container chamber-avatar-stage">
+          <CharacterAvatar
+            avatarId={character.avatarId}
             isSpeaking={isSpeaking}
+            size="large"
+            className="chamber-avatar"
           />
         </div>
 
@@ -430,7 +426,9 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
             type="button"
             className={`mic-button ${isListening ? "listening-pulse" : ""}`}
             onClick={handleToggleVoiceInput}
-            title={isListening ? "Listening... Click to stop" : "Speak via Microphone (Voice Input)"}
+            title={isListening ? "Recording — click to stop" : "Speak via microphone (Sarvam live transcription)"}
+            aria-pressed={isListening}
+            disabled={isLoading || micStatus === "finishing"}
           >
             <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" strokeWidth="2">
               <path d="M12 1a3 3 0 0 0-3 3v8a3 3 0 0 0 6 0V4a3 3 0 0 0-3-3z"></path>
@@ -438,7 +436,7 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
               <line x1="12" y1="19" x2="12" y2="23"></line>
               <line x1="8" y1="23" x2="16" y2="23"></line>
             </svg>
-            {isListening && <span className="mic-live-tag">REC</span>}
+            {isListening && <span className="mic-live-tag">{micStatus === "listening" ? "REC" : "…"}</span>}
           </button>
 
           {/* Message Input Field */}
@@ -446,10 +444,17 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
             type="text"
             className="message-input-field"
             value={inputText}
-            onChange={(e) => setInputText(e.target.value)}
-            placeholder={isListening ? "Listening to your voice..." : `Ask ${character.name} anything about ${event.year}...`}
+            onChange={(e) => updateInput(e.target.value)}
+            placeholder={isListening ? "Listening… your words will appear here" : `Ask ${character.name} anything about ${event.year}...`}
+            aria-label={`Message to ${character.name}`}
             disabled={isLoading}
           />
+
+          {inputText && (
+            <button type="button" className="clear-input-button" onClick={handleClearInput} title="Clear message" aria-label="Clear message">
+              ✕
+            </button>
+          )}
 
           {/* Send Action Button */}
           <button
@@ -464,6 +469,13 @@ export function InteractionRoom({ event, character, onBackToCharacters, onBackTo
             </svg>
           </button>
         </form>
+        {isListening && (
+          <div className={`voice-status-line ${voiceActivity ? "hearing" : ""}`} role="status">
+            <span className="voice-status-dot"></span>
+            {voiceActivity && micStatus === "listening" ? "Hearing you…" : MIC_STATUS_TEXT[micStatus]}
+            <span className="voice-status-hint">Edit the text freely. Nothing is sent until you press INQUIRE.</span>
+          </div>
+        )}
       </div>
 
       {/* History Log Drawer Modal */}

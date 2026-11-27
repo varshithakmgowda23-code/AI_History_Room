@@ -102,10 +102,10 @@ function App() {
           </div>
 
           {/* Gemini API Indicator */}
-          <div className={`gemini-status-pill ${geminiConfigured ? "configured" : "demo"}`} title={geminiConfigured ? "Gemini AI Configured" : "Demo Mode Active: Set GEMINI_API_KEY in backend/.env for live AI"}>
+          <div className={`gemini-status-pill ${geminiConfigured ? "configured" : "demo"}`} title={geminiConfigured ? "Gemini AI Configured" : "Gemini not configured: set GEMINI_API_KEY in backend/.env"}>
             <span className="gemini-icon">✦</span>
             <span className="gemini-label">
-              {geminiConfigured ? "GEMINI LIVE" : "DEMO MODE"}
+              {geminiConfigured ? "GEMINI LIVE" : "GEMINI OFF"}
             </span>
           </div>
 

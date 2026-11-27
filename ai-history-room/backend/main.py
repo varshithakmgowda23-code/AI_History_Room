@@ -1,11 +1,17 @@
+import logging
 import os
 import re
 from typing import List, Optional
 from fastapi import FastAPI, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
-from dotenv import load_dotenv
+from dotenv import dotenv_values, load_dotenv
 from google import genai
+from google.genai import errors as genai_errors
+
+logger = logging.getLogger("ai_history_room")
+
+from voice import router as voice_router, sarvam_key_configured  # noqa: E402
 
 # Resolve .env relative to this file
 ENV_PATH = os.path.join(os.path.dirname(__file__), ".env")
@@ -16,6 +22,8 @@ app = FastAPI(
     docs_url="/docs",
     openapi_url="/openapi.json"
 )
+
+app.include_router(voice_router)
 
 app.add_middleware(
     CORSMiddleware,
@@ -32,15 +40,60 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+PLACEHOLDER_KEYS = {"", "your_gemini_api_key_here"}
+DEFAULT_MODEL = "gemini-2.5-flash"
+
+
+def _setting(name: str) -> str:
+    """Reads a setting from backend/.env on each call, so edits apply without a restart.
+    A non-empty value in .env wins; otherwise the process environment is used."""
+    file_value = (dotenv_values(ENV_PATH).get(name) or "").strip() if os.path.exists(ENV_PATH) else ""
+    return file_value or (os.getenv(name) or "").strip()
+
+
+def _read_api_key() -> str:
+    return _setting("GEMINI_API_KEY")
+
+
+def gemini_key_configured() -> bool:
+    return _read_api_key() not in PLACEHOLDER_KEYS
+
+
+def demo_mode_enabled() -> bool:
+    """Scripted demo replies are used only when DEMO_MODE=true is set explicitly in backend/.env."""
+    return _setting("DEMO_MODE").lower() in {"1", "true", "yes"}
+
+
+def gemini_models() -> List[str]:
+    """Configured model first. Fallbacks are tried only when a model is not found."""
+    configured = _setting("GEMINI_MODEL") or DEFAULT_MODEL
+    return list(dict.fromkeys([configured, "gemini-3.8-flash", "gemini-3.5-flash", DEFAULT_MODEL]))
+
+
 def get_gemini_client():
-    load_dotenv(ENV_PATH, override=True)
-    key = os.getenv("GEMINI_API_KEY")
-    if key and key.strip() and key.strip() != "your_gemini_api_key_here":
-        try:
-            return genai.Client(api_key=key.strip())
-        except Exception:
-            return None
-    return None
+    """Returns a Gemini client, or None when no key is configured. Never logs the key."""
+    key = _read_api_key()
+    if key in PLACEHOLDER_KEYS:
+        return None
+    return genai.Client(api_key=key)
+
+
+def chat_error(status_code: int, code: str, message: str) -> HTTPException:
+    return HTTPException(status_code=status_code, detail={"code": code, "message": message})
+
+
+def describe_gemini_error(error: Exception) -> HTTPException:
+    """Maps a Gemini failure to a clear error without exposing the key or raw provider output."""
+    if isinstance(error, genai_errors.APIError):
+        text = f"{error.status or ''} {error.message or ''}".upper()
+        if error.code in (401, 403) or "API_KEY" in text or "API KEY" in text:
+            return chat_error(502, "gemini_auth", "Gemini rejected the API key. Check GEMINI_API_KEY in backend/.env.")
+        if error.code == 429:
+            return chat_error(503, "gemini_quota", "Gemini quota or rate limit reached. Wait a minute and try again.")
+        if error.code == 404:
+            return chat_error(502, "gemini_model", "The configured Gemini model is not available. Check GEMINI_MODEL in backend/.env.")
+        return chat_error(502, "gemini_error", f"Gemini returned an error ({error.code}). Please try again.")
+    return chat_error(502, "gemini_unreachable", "Could not reach Gemini. Check the internet connection and try again.")
 
 class ChatTurn(BaseModel):
     role: str  # "user" or "character"
@@ -54,10 +107,11 @@ class ChatRequest(BaseModel):
 
 @app.get("/")
 def home():
-    has_key = bool(os.getenv("GEMINI_API_KEY") and os.getenv("GEMINI_API_KEY") != "your_gemini_api_key_here")
     return {
         "message": "AI History Room Backend is running!",
-        "gemini_configured": has_key,
+        "gemini_configured": gemini_key_configured(),
+        "demo_mode": demo_mode_enabled(),
+        "sarvam_configured": sarvam_key_configured(),
         "status": "online"
     }
 
@@ -191,27 +245,41 @@ def get_smart_historical_response(character: str, event: str, message: str, hist
 
 @app.post("/chat")
 def chat(request: ChatRequest):
-    client = get_gemini_client()
-
-    # If Gemini is not configured, supply our rich dynamic historical response
-    if client is None:
-        smart_reply = get_smart_historical_response(
-            character=request.character,
-            event=request.event,
-            message=request.message,
-            history=request.history
+    if not gemini_key_configured():
+        if demo_mode_enabled():
+            # Explicit offline demo: scripted replies, clearly flagged as demo to the frontend.
+            return {
+                "reply": get_smart_historical_response(
+                    character=request.character,
+                    event=request.event,
+                    message=request.message,
+                    history=request.history
+                ),
+                "is_demo": True,
+                "character": request.character
+            }
+        raise chat_error(
+            503,
+            "gemini_not_configured",
+            "Gemini is not configured. Add GEMINI_API_KEY to backend/.env and try again.",
         )
-        return {
-            "reply": f"[HISTORICAL DEMO ENGINE - Add GEMINI_API_KEY to backend/.env for live Gemini 2.5 Flash]\n\n{smart_reply}",
-            "is_demo": True,
-            "character": request.character
-        }
+
+    try:
+        client = get_gemini_client()
+    except Exception as error:
+        logger.error("Gemini client could not be created: %s", type(error).__name__)
+        raise chat_error(502, "gemini_init", "The Gemini client could not start. Check GEMINI_API_KEY in backend/.env.")
+
+    # Earlier turns only: the frontend also sends the current question as the last history item.
+    earlier_turns = list(request.history or [])
+    if earlier_turns and earlier_turns[-1].role == "user" and earlier_turns[-1].content == request.message:
+        earlier_turns = earlier_turns[:-1]
 
     # Format multi-turn dialogue history
     history_context = ""
-    if request.history:
+    if earlier_turns:
         history_context = "\nPrior Conversation Context:\n"
-        for turn in request.history[-8:]:
+        for turn in earlier_turns[-8:]:
             speaker = request.character if turn.role in ("character", "model") else "Inquirer"
             history_context += f"{speaker}: {turn.content}\n"
 
@@ -236,36 +304,28 @@ The traveler directly asks:
 Your response as {request.character}:
 """
 
-    models_to_try = ["gemini-2.5-flash", "gemini-2.0-flash", "gemini-1.5-flash"]
     last_error = None
-
-    for model_name in models_to_try:
+    for model_name in gemini_models():
         try:
-            response = client.models.generate_content(
-                model=model_name,
-                contents=prompt
-            )
+            response = client.models.generate_content(model=model_name, contents=prompt)
+        except genai_errors.APIError as error:
+            last_error = error
+            logger.warning("Gemini request failed: model=%s code=%s status=%s", model_name, error.code, error.status)
+            if error.code == 404 or (error.code or 0) >= 500:
+                continue  # Model retired, unknown or overloaded: try the next one.
+            raise describe_gemini_error(error)
+        except Exception as error:
+            logger.warning("Gemini request failed: model=%s error=%s", model_name, type(error).__name__)
+            raise describe_gemini_error(error)
 
-            if response and response.text:
-                return {
-                    "reply": response.text.strip(),
-                    "is_demo": False,
-                    "character": request.character
-                }
-        except Exception as e:
-            last_error = e
-            continue
+        text = (response.text or "").strip() if response else ""
+        if not text:
+            raise chat_error(502, "gemini_empty", "Gemini returned an empty reply, possibly blocked by safety filters. Try rephrasing.")
+        return {
+            "reply": text,
+            "is_demo": False,
+            "model": model_name,
+            "character": request.character
+        }
 
-    # Fallback to dynamic historical engine if API rate-limited or transient error
-    fallback = get_smart_historical_response(
-        character=request.character,
-        event=request.event,
-        message=request.message,
-        history=request.history
-    )
-    return {
-        "reply": f"[AI Temporarily Fallback - Gemini Quota or Connectivity Issue]\n\n{fallback}",
-        "is_demo": True,
-        "character": request.character,
-        "error_details": str(last_error) if last_error else "Model error"
-    }
+    raise describe_gemini_error(last_error or RuntimeError("No Gemini model available"))

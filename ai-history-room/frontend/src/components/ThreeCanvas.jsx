@@ -140,7 +140,7 @@ export function ThreeCanvas({ eventId, characterId, isSpeaking = false, classNam
       container.removeEventListener('mousemove', handleMouseMove);
       window.removeEventListener('resize', handleResize);
       if (renderer.domElement && renderer.domElement.parentNode) {
-        renderer.domElement.parentNode.removeChild(renderer.domElement.parentNode);
+        renderer.domElement.parentNode.removeChild(renderer.domElement);
       }
       renderer.dispose();
     };

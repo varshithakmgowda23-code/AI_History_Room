@@ -782,6 +782,26 @@
   width: 100%;
 }
 
+.three-d-stage-container.chamber-avatar-stage {
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+  background: radial-gradient(ellipse at 50% 35%, rgba(212, 175, 55, 0.14), transparent 60%), #020306;
+}
+
+.chamber-avatar-stage .chamber-avatar {
+  height: 100%;
+  display: flex;
+  align-items: flex-end;
+  justify-content: center;
+}
+
+.chamber-avatar-stage .chamber-avatar svg {
+  width: auto;
+  height: 92%;
+  max-height: 420px;
+}
+
 .three-d-stage-container {
   width: 100%;
   max-width: 960px;
@@ -1169,6 +1189,63 @@
 
 .message-input-field::placeholder {
   color: #64748b;
+}
+
+/* Sarvam voice input: clear button and live recording status */
+.clear-input-button {
+  background: transparent;
+  border: none;
+  color: var(--game-text-muted, #94a3b8);
+  font-size: 14px;
+  width: 28px;
+  height: 28px;
+  border-radius: 6px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.clear-input-button:hover {
+  color: var(--game-text);
+  background: rgba(148, 163, 184, 0.12);
+}
+
+.mic-button:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.voice-status-line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 0 4px;
+  font-size: 12px;
+  color: #fca5a5;
+}
+
+.voice-status-dot {
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #ef4444;
+  animation: voice-status-pulse 1.4s ease-in-out infinite;
+}
+
+.voice-status-line.hearing .voice-status-dot {
+  animation-duration: 0.6s;
+  box-shadow: 0 0 0 4px rgba(239, 68, 68, 0.25);
+}
+
+.voice-status-hint {
+  color: var(--game-text-muted, #94a3b8);
+  margin-left: auto;
+}
+
+@keyframes voice-status-pulse {
+  0%, 100% { opacity: 1; }
+  50% { opacity: 0.35; }
 }
 
 .transmit-button {
