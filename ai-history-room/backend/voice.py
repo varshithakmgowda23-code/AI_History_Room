@@ -299,7 +299,7 @@ def text_to_speech(request: SpeechRequest):
             language_code=language,
             model=TTS_MODEL,
             speaker=speaker,
-            pace=0.95,
+            pace=1.2,
         )
     except ApiError as error:
         code, message = _describe_sarvam_status(error.status_code, error.body)
